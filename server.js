@@ -13,9 +13,14 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const SELFTEST = process.argv.includes('--selftest');   // start, prove it boots, exit: used before Jarvis restarts itself
 const DATA = path.join(ROOT, 'data');
-fs.mkdirSync(DATA, { recursive: true });
+fs.mkdirSync(DATA, { recursive: true, mode: 0o700 });
+fs.chmodSync(DATA, 0o700);
 
 const readJson = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
+const configFile = path.join(ROOT, 'config.json');
+if (fs.existsSync(configFile) && (fs.statSync(configFile).mode & 0o077)) {
+  fs.chmodSync(configFile, 0o600);
+}
 const config = {
   port: 4747,
   owner_handles: [],          // your own phone number / Apple ID email, e.g. ["+15551234567"]
@@ -24,15 +29,41 @@ const config = {
   model: '',                  // empty = Claude Code's default
   timeout_minutes: 15,
   own_account: false,         // true once Messages on this Mac is signed in to Jarvis's own Apple ID
-  ...readJson(path.join(ROOT, 'config.json'), {}),
+  ...readJson(configFile, {}),
 };
 const STATE_FILE = path.join(DATA, 'state.json');
 const state = { session: null, lastRowId: null, reminders: [], nodes: [], ...readJson(STATE_FILE, {}) };
 const save = () => fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
 
-const TOKEN_FILE = path.join(DATA, 'token');
-if (!fs.existsSync(TOKEN_FILE)) fs.writeFileSync(TOKEN_FILE, crypto.randomBytes(24).toString('hex'), { mode: 0o600 });
-const TOKEN = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
+// Credentials are valid only during this server process. A previous listener's
+// launcher or CLI token cannot authenticate to a new listener.
+const TOKEN = crypto.randomBytes(32).toString('hex');
+const CONSOLE_TOKEN = crypto.randomBytes(32).toString('hex');
+const launcherDir = path.join(os.homedir(), 'Library', 'Application Support', 'Jarvis');
+
+function writePrivateFile(file, contents) {
+  const temp = file + '.' + crypto.randomUUID() + '.tmp';
+  fs.writeFileSync(temp, contents, { flag: 'wx', mode: 0o600 });
+  fs.renameSync(temp, file);
+}
+
+function publishLocalAccess(port) {
+  fs.mkdirSync(launcherDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(launcherDir, 0o700);
+  writePrivateFile(path.join(DATA, 'owner-api-token'), TOKEN);
+  const form = `<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; form-action http://127.0.0.1:${port}/app; base-uri 'none'">
+<title>Open Jarvis</title><form method="post" action="http://127.0.0.1:${port}/app">
+<input type="hidden" name="key" value="${CONSOLE_TOKEN}"><button>Open Jarvis</button></form>
+<script>document.forms[0].submit()</script>`;
+  writePrivateFile(path.join(launcherDir, 'console.html'), form);
+}
+
+function matchesKey(input, expected) {
+  const supplied = Buffer.from(String(input || ''));
+  const key = Buffer.from(expected);
+  return supplied.length === key.length && crypto.timingSafeEqual(supplied, key);
+}
 
 // Keep the Mac from idle-sleeping while Jarvis runs (it still sleeps when the lid closes).
 spawn('/usr/bin/caffeinate', ['-i', '-w', String(process.pid)], { stdio: 'ignore' }).on('error', () => {});
@@ -85,8 +116,8 @@ const HISTORY = path.join(DATA, 'history.jsonl');
 // Self-changes are applied by the service, not left to the model to remember: every request that touched Jarvis's
 // own files is recorded, the screen is refreshed, and the service restarts only if the new code is proven to boot.
 const git = (...a) => new Promise(r => execFile('git', ['-C', ROOT, '-c', 'user.name=Jarvis', '-c', 'user.email=jarvis@localhost', ...a], (e, so, se) => r({ ok: !e, out: (so || '').trim(), err: (se || '').trim() })));
-async function bootCheck() {
-  const run = args => new Promise(r => execFile(process.execPath, args, { cwd: ROOT, timeout: 20000 }, (e, so, se) => r(e ? (se || e.message).trim().slice(0, 600) : '')));
+async function bootCheck(cwd = ROOT) {
+  const run = args => new Promise(r => execFile(process.execPath, args, { cwd, timeout: 20000 }, (e, so, se) => r(e ? (se || e.message).trim().slice(0, 600) : '')));
   return await run(['--check', 'server.js']) || await run(['--check', 'j.js']) || await run(['server.js', '--selftest']);
 }
 async function applyFiles(files) {
@@ -98,29 +129,65 @@ async function applyFiles(files) {
   if (files.includes('app.html')) notice('reload', '');
   return '';
 }
-async function applySelfChanges(label) {
-  const st = await git('status', '--porcelain');
-  if (!st.ok || !st.out) return '';
-  const files = st.out.split('\n').map(l => l.trim().split(/\s+/).slice(1).join(' ').replace(/^"|"$/g, ''));
-  await git('add', '-A'); await git('commit', '-m', 'Jarvis: ' + label.replace(/\s+/g, ' ').slice(0, 70));
-  log('self-change recorded:', files.join(', '));
-  return applyFiles(files);
+// Self-edits run in their own checkout. Only commits from that checkout can be applied.
+async function startSelfEdit() {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-edit-'));
+  const checkout = path.join(temp, 'source');
+  const result = await git('worktree', 'add', '--detach', checkout, 'HEAD');
+  if (!result.ok) {
+    fs.rmSync(temp, { recursive: true, force: true });
+    return null;
+  }
+  return checkout;
+}
+async function finishSelfEdit(checkout, label) {
+  if (!checkout) return '';
+  const run = (...args) => git('-C', checkout, ...args);
+  const keep = () => '\n\nThe change was left for review in ' + checkout + '. The running copy was preserved.';
+  const added = await run('add', '-A');
+  if (!added.ok) return keep();
+  const changed = await run('diff', '--cached', '--no-renames', '--name-only', '-z');
+  if (!changed.ok) return keep();
+  const files = changed.out.split('\0').filter(Boolean);
+  let message = '';
+  if (files.length) {
+    if (files.some(f => f === 'server.js' || f === 'j.js')) {
+      const problem = await bootCheck(checkout);
+      if (problem) return keep() + ' Boot check: ' + problem.slice(0, 200);
+    }
+    const committed = await run('commit', '-m', 'Jarvis: ' + label.replace(/\s+/g, ' ').slice(0, 70));
+    if (!committed.ok) return keep();
+    const rev = await run('rev-parse', 'HEAD');
+    if (!rev.ok) return keep();
+    const merged = await git('merge', '--ff-only', rev.out);
+    if (!merged.ok) return keep();
+    if (files.includes('app.html')) notice('reload', '');
+    if (files.some(f => f === 'server.js' || f === 'j.js')) {
+      chain.then(() => setTimeout(() => process.exit(0), 1500));
+    }
+    log('self-change recorded:', files.join(', '));
+  }
+  const removed = await git('worktree', 'remove', '--force', checkout);
+  if (removed.ok) fs.rmSync(path.dirname(checkout), { recursive: true, force: true });
+  else message = '\n\nTemporary checkout retained at ' + checkout;
+  return message;
 }
 function ask(text, channel) {
   const job = chain.then(async () => {
-    let tier = pickTier(text), reply = await runClaude(text, channel, tier);
-    while (/^\s*ESCALATE\b/.test(reply) && tier < TIERS.length - 1) reply = await runClaude(text, channel, ++tier);
-    reply += await applySelfChanges(text).catch(() => '');
+    const checkout = await startSelfEdit();
+    let tier = pickTier(text), reply = await runClaude(text, channel, tier, checkout);
+    while (/^\s*ESCALATE\b/.test(reply) && tier < TIERS.length - 1) reply = await runClaude(text, channel, ++tier, checkout);
+    reply += await finishSelfEdit(checkout, text);
     fs.appendFile(HISTORY, JSON.stringify({ at: Date.now(), channel, text, reply, model: TIERS[tier] }) + '\n', () => {});
     return reply;
   });
   chain = job.catch(() => {});
   return job;
 }
-async function runClaude(text, channel, tier) {
+async function runClaude(text, channel, tier, checkout) {
   return new Promise((resolve) => {
     const system = fs.readFileSync(path.join(ROOT, 'prompt.md'), 'utf8')
-      .replaceAll('{{ROOT}}', ROOT).replaceAll('{{NODE}}', process.execPath)
+      .replaceAll('{{EDIT_ROOT}}', checkout || '[source checkout unavailable]').replaceAll('{{ROOT}}', ROOT).replaceAll('{{NODE}}', process.execPath)
       + (tier < TIERS.length - 1 ? '\n\nYou are the fast, low-cost tier. If this request needs deeper reasoning, long writing or careful multi-step judgement than you can do well, reply with exactly the single word ESCALATE and nothing else, before doing any work. Otherwise just do it.' : '');
     const args = ['-p', '--output-format', 'json',
       '--append-system-prompt', system,
@@ -235,10 +302,19 @@ let telegram = 'off';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const tg = (method, params, ms = 15000) => fetch(`https://api.telegram.org/bot${TG}/${method}`,
   { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(params), signal: AbortSignal.timeout(ms) }).then(r => r.json());
-async function tgSend(text) {
+async function tgSend(text, start = 0, acknowledged = null) {
   if (!TG || !state.tgChat) return false;
-  try { for (let i = 0; i < text.length; i += 4000) await tg('sendMessage', { chat_id: state.tgChat, text: text.slice(i, i + 4000) }); return true; }
-  catch (e) { log('telegram send failed', e.message); return false; }
+  try {
+    for (let i = start; i < text.length; i += 4000) {
+      const result = await tg('sendMessage', { chat_id: state.tgChat, text: text.slice(i, i + 4000) });
+      if (!result.ok) return false;
+      if (acknowledged) acknowledged(Math.min(i + 4000, text.length));
+    }
+    return text.length > 0;
+  } catch (e) {
+    log('telegram send failed', e.message);
+    return false;
+  }
 }
 async function tgLoop() {
   for (;;) {
@@ -274,13 +350,42 @@ if (!SELFTEST) tgLoop();
 const notifyOwner = async text => (await sendText(text)) || tgSend(text);
 
 /* ---------------- reminders ---------------- */
-if (!SELFTEST) setInterval(() => {
-  const now = Date.now();
-  const due = state.reminders.filter(r => r.at <= now);
-  if (!due.length) return;
-  state.reminders = state.reminders.filter(r => r.at > now); save();
-  for (const r of due) { notice('reminder', r.text); notifyOwner('Reminder: ' + r.text); }
-}, 1000);
+let deliveringReminders = false;
+async function deliverReminders() {
+  if (deliveringReminders) return;
+  deliveringReminders = true;
+  try {
+    const now = Date.now();
+    const due = state.reminders.filter(r => r.at <= now && !(r.retryAt > now));
+    for (const reminder of due) {
+      if (!state.reminders.includes(reminder)) continue;
+      if (!reminder.notified) {
+        notice('reminder', reminder.text);
+        reminder.notified = true;
+      }
+      const text = 'Reminder: ' + reminder.text;
+      // Resume after the last acknowledged Telegram chunk if a later chunk failed.
+      let sent = !reminder.telegramOffset && await sendText(text);
+      if (!sent) {
+        sent = await tgSend(text, reminder.telegramOffset || 0, offset => {
+          reminder.telegramOffset = offset;
+          save();
+        });
+      }
+      if (sent) {
+        state.reminders = state.reminders.filter(r => r !== reminder);
+      } else {
+        reminder.retryAt = Date.now() + 60000;
+      }
+      save();
+    }
+  } catch (e) {
+    log('reminder delivery failed', e.message);
+  } finally {
+    deliveringReminders = false;
+  }
+}
+if (!SELFTEST) setInterval(deliverReminders, 1000);
 
 /* ---------------- access web: everything Jarvis can reach ---------------- */
 const PROFILE = path.join(DATA, 'browser-profile');
@@ -378,20 +483,51 @@ async function accessTree() {
 }
 
 /* ---------------- http (this Mac only) ---------------- */
-const page = () => fs.readFileSync(path.join(ROOT, 'app.html'), 'utf8').replace('{{TOKEN}}', TOKEN);
+// Public loopback requests receive instructions. A tab unlocked from the
+// private file holds its process-scoped console key in same-origin session storage.
+const lockedPage = `<!doctype html><meta charset="utf-8"><title>Open Jarvis</title>
+<p>Open the Jarvis Mac app or run <code>node j.js console</code> from your Jarvis folder.</p>
+<script>
+(async () => {
+  const key = sessionStorage.getItem('jarvis.console');
+  if (!key) return;
+  const reply = await fetch('/app', { headers: { 'x-jarvis-token': key }, cache: 'no-store' });
+  if (!reply.ok) { sessionStorage.removeItem('jarvis.console'); return; }
+  const html = await reply.text();
+  document.open(); document.write(html); document.close();
+})().catch(() => {});
+</script>`;
+const htmlHeaders = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
+  'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY', 'x-content-type-options': 'nosniff' };
 const json = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
 const server = http.createServer(async (req, res) => {
   const host = String(req.headers.host || '');
   if (!/^(127\.0\.0\.1|localhost):\d+$/.test(host)) return json(res, 403, { error: 'forbidden' });
   const url = new URL(req.url, 'http://x');
+  const supplied = req.headers['x-jarvis-token'];
+  if (req.method === 'POST' && url.pathname === '/app') {
+    let body = '';
+    for await (const chunk of req) {
+      body += chunk;
+      if (body.length > 256) return json(res, 413, {});
+    }
+    if (!matchesKey(new URLSearchParams(body).get('key'), CONSOLE_TOKEN)) {
+      return json(res, 401, { error: 'Open the private Jarvis launcher.' });
+    }
+    res.writeHead(200, htmlHeaders);
+    return res.end(`<!doctype html><meta charset="utf-8"><script>
+      sessionStorage.setItem('jarvis.console', '${CONSOLE_TOKEN}'); location.replace('/app');
+    </script>`);
+  }
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/app')) {
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-    return res.end(page());
+    if (supplied && !matchesKey(supplied, CONSOLE_TOKEN)) return json(res, 401, { error: 'Session expired' });
+    res.writeHead(200, htmlHeaders);
+    return res.end(supplied ? fs.readFileSync(path.join(ROOT, 'app.html'), 'utf8') : lockedPage);
   }
   if (!url.pathname.startsWith('/api/')) return json(res, 404, { error: 'not found' });
-  // Every API call needs the secret token, so other websites open in a browser cannot command Jarvis.
-  const given = Buffer.from(String(req.headers['x-jarvis-token'] || ''));
-  if (given.length !== TOKEN.length || !crypto.timingSafeEqual(given, Buffer.from(TOKEN))) return json(res, 401, { error: 'unauthorized' });
+  if (!matchesKey(supplied, TOKEN) && !matchesKey(supplied, CONSOLE_TOKEN)) {
+    return json(res, 401, { error: 'unauthorized' });
+  }
   let body = {};
   if (req.method === 'POST') {
     let raw = ''; for await (const c of req) { raw += c; if (raw.length > 1e6) return json(res, 413, {}); }
@@ -503,4 +639,7 @@ const server = http.createServer(async (req, res) => {
 });
 server.requestTimeout = 0; server.headersTimeout = 0; server.timeout = 0;
 if (SELFTEST) setTimeout(() => process.exit(0), 700);
-server.listen(SELFTEST ? 0 : config.port, '127.0.0.1', () => log(`Jarvis is up at http://127.0.0.1:${config.port}  (texting: ${imessage})`));
+server.listen(SELFTEST ? 0 : config.port, '127.0.0.1', () => {
+  if (!SELFTEST) publishLocalAccess(server.address().port);
+  log(`Jarvis is up on loopback (texting: ${imessage})`);
+});

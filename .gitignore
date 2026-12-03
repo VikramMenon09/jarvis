@@ -3,3 +3,4 @@ data/
 config.json
 .DS_Store
 .playwright-mcp/
+config.json.*

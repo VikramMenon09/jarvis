@@ -80,7 +80,7 @@ kbd{font:inherit;border:.5px solid var(--faint);border-radius:4px;padding:0 5px;
 <button class="icon" id="center" aria-label="Recentre" title="Recentre (⌘0)"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v4M12 17v4M3 12h4M17 12h4"/></svg></button>
 
 <script>
-const TOKEN = '{{TOKEN}}';
+const TOKEN = sessionStorage.getItem('jarvis.console');
 const $ = id => document.getElementById(id);
 const api = (m, r, b) => fetch(r, { method: m, headers: { 'x-jarvis-token': TOKEN, 'content-type': 'application/json' }, body: b ? JSON.stringify(b) : undefined }).then(r => r.json());
 const bridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.jarvis;

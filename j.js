@@ -1,12 +1,22 @@
 #!/usr/bin/env node
 // Small command Jarvis's brain uses to reach the Jarvis service: reminders and texts.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
-const token = fs.readFileSync(path.join(ROOT, 'data/token'), 'utf8').trim();
+if (process.argv[2] === 'console') {
+  const launcher = path.join(os.homedir(), 'Library', 'Application Support', 'Jarvis', 'console.html');
+  if (!fs.existsSync(launcher)) {
+    console.error('Start the Jarvis service first.');
+    process.exit(1);
+  }
+  execFileSync('/usr/bin/open', [launcher]);
+  process.exit(0);
+}
+const token = fs.readFileSync(path.join(ROOT, 'data/owner-api-token'), 'utf8').trim();
 let port = 4747;
 try { port = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8')).port || port; } catch {}
 
