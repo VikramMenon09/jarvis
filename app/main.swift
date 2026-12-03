@@ -4,7 +4,36 @@ import WebKit
 import AVFoundation
 import Speech
 
-let serviceURL = URL(string: "http://127.0.0.1:4747/app")!
+let bootstrapURL = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/Jarvis/console.html")
+
+// Read the owner's atomic bootstrap snapshot without following a substituted symlink.
+func readBootstrap(_ url: URL) -> (html: String, port: Int)? {
+    let directory = open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard directory >= 0 else { return nil }
+    defer { close(directory) }
+    var info = stat()
+    guard fstat(directory, &info) == 0, info.st_uid == getuid(), info.st_mode & 0o077 == 0 else { return nil }
+    let fd = openat(directory, url.lastPathComponent, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    guard fd >= 0 else { return nil }
+    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    guard fstat(fd, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFREG,
+          info.st_mode & 0o077 == 0, info.st_size > 0, info.st_size <= 65536,
+          let data = try? file.read(upToCount: 65537), data.count <= 65536,
+          let html = String(data: data, encoding: .utf8) else { return nil }
+    let pattern = #"<form\b[^>]*?\saction=["']http://127\.0\.0\.1:(\d{1,5})/app["']"#
+    guard let match = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)
+        .firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+          let range = Range(match.range(at: 1), in: html),
+          let port = Int(html[range]), (1...65535).contains(port) else { return nil }
+    return (html, port)
+}
+
+func isConsoleURL(_ url: URL?, port: Int?) -> Bool {
+    guard let url = url, let port = port else { return false }
+    return url.scheme == "http" && url.host == "127.0.0.1" && url.port == port &&
+        url.path == "/app" && url.user == nil && url.password == nil && url.query == nil
+}
 
 /// The invisible title bar: drag it to move the window, double-click to zoom, like any Mac app.
 final class DragStrip: NSView {
@@ -17,6 +46,8 @@ final class DragStrip: NSView {
 final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, AVSpeechSynthesizerDelegate {
     var window: NSWindow!
     var web: WKWebView!
+    private var consolePort: Int?
+    private var scheduledRetry: DispatchWorkItem?
 
     // voice out
     let synth = AVSpeechSynthesizer()
@@ -99,16 +130,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     @objc func reload() { load() }
     @objc func newChat() { web.evaluateJavaScript("window.jarvisCmd && window.jarvisCmd('new')", completionHandler: nil) }
     @objc func recentre() { web.evaluateJavaScript("window.jarvisCmd && window.jarvisCmd('center')", completionHandler: nil) }
-    func load() { web.load(URLRequest(url: serviceURL, cachePolicy: .reloadIgnoringLocalCacheData)) }
-    func retry() { DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.load() } }
-    func webView(_ w: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError e: Error) { retry() }
-    func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) { retry() }
+    func load() {
+        scheduledRetry?.cancel()
+        scheduledRetry = nil
+        consolePort = nil
+        guard let bootstrap = readBootstrap(bootstrapURL) else { retry(); return }
+        consolePort = bootstrap.port
+        web.loadHTMLString(bootstrap.html, baseURL: bootstrapURL)
+    }
+
+    func retry() {
+        guard scheduledRetry == nil else { return }
+        let task = DispatchWorkItem { [weak self] in self?.load() }
+        scheduledRetry = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: task)
+    }
+
+    func webView(_ w: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard action.targetFrame?.isMainFrame == true, let url = action.request.url else {
+            decisionHandler(.cancel); return
+        }
+        let bootstrap = url == bootstrapURL && action.navigationType == .other
+        decisionHandler(bootstrap || isConsoleURL(url, port: consolePort) ? .allow : .cancel)
+    }
+
+    func webView(_ w: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        let url = response.response.url
+        guard response.isForMainFrame, url == bootstrapURL || isConsoleURL(url, port: consolePort) else {
+            decisionHandler(.cancel); return
+        }
+        if let http = response.response as? HTTPURLResponse, [401, 403, 503].contains(http.statusCode) {
+            decisionHandler(.cancel); retry(); return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ w: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError e: Error) {
+        if (e as NSError).code != NSURLErrorCancelled { retry() }
+    }
+    func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) {
+        if (e as NSError).code != NSURLErrorCancelled { retry() }
+    }
 
     func send(_ obj: [String: Any]) {
         guard let d = try? JSONSerialization.data(withJSONObject: obj), let s = String(data: d, encoding: .utf8) else { return }
-        DispatchQueue.main.async { self.web.evaluateJavaScript("window.native && window.native(\(s))", completionHandler: nil) }
+        DispatchQueue.main.async {
+            guard isConsoleURL(self.web.url, port: self.consolePort) else { return }
+            self.web.evaluateJavaScript("window.native && window.native(\(s))", completionHandler: nil)
+        }
     }
     func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
+        let origin = m.frameInfo.securityOrigin
+        guard m.webView === web, m.frameInfo.isMainFrame, origin.protocol == "http",
+              origin.host == "127.0.0.1", origin.port == consolePort,
+              isConsoleURL(m.frameInfo.request.url, port: consolePort),
+              isConsoleURL(web.url, port: consolePort) else { return }
         guard let body = m.body as? [String: Any], let cmd = body["cmd"] as? String else { return }
         switch cmd {
         case "listen": startListening()

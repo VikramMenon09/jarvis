@@ -13,7 +13,8 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const SELFTEST = process.argv.includes('--selftest');   // start, prove it boots, exit: used before Jarvis restarts itself
 const DATA = path.join(ROOT, 'data');
-fs.mkdirSync(DATA, { recursive: true });
+fs.mkdirSync(DATA, { recursive: true, mode: 0o700 });
+fs.chmodSync(DATA, 0o700);
 
 const readJson = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
 const configFile = path.join(ROOT, 'config.json');
@@ -34,9 +35,35 @@ const STATE_FILE = path.join(DATA, 'state.json');
 const state = { session: null, lastRowId: null, reminders: [], nodes: [], ...readJson(STATE_FILE, {}) };
 const save = () => fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
 
-const TOKEN_FILE = path.join(DATA, 'token');
-if (!fs.existsSync(TOKEN_FILE)) fs.writeFileSync(TOKEN_FILE, crypto.randomBytes(24).toString('hex'), { mode: 0o600 });
-const TOKEN = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
+// Credentials are valid only during this server process. A previous listener's
+// launcher or CLI token cannot authenticate to a new listener.
+const TOKEN = crypto.randomBytes(32).toString('hex');
+const CONSOLE_TOKEN = crypto.randomBytes(32).toString('hex');
+const launcherDir = path.join(os.homedir(), 'Library', 'Application Support', 'Jarvis');
+
+function writePrivateFile(file, contents) {
+  const temp = file + '.' + crypto.randomUUID() + '.tmp';
+  fs.writeFileSync(temp, contents, { flag: 'wx', mode: 0o600 });
+  fs.renameSync(temp, file);
+}
+
+function publishLocalAccess(port) {
+  fs.mkdirSync(launcherDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(launcherDir, 0o700);
+  writePrivateFile(path.join(DATA, 'owner-api-token'), TOKEN);
+  const form = `<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; form-action http://127.0.0.1:${port}/app; base-uri 'none'">
+<title>Open Jarvis</title><form method="post" action="http://127.0.0.1:${port}/app">
+<input type="hidden" name="key" value="${CONSOLE_TOKEN}"><button>Open Jarvis</button></form>
+<script>document.forms[0].submit()</script>`;
+  writePrivateFile(path.join(launcherDir, 'console.html'), form);
+}
+
+function matchesKey(input, expected) {
+  const supplied = Buffer.from(String(input || ''));
+  const key = Buffer.from(expected);
+  return supplied.length === key.length && crypto.timingSafeEqual(supplied, key);
+}
 
 // Keep the Mac from idle-sleeping while Jarvis runs (it still sleeps when the lid closes).
 spawn('/usr/bin/caffeinate', ['-i', '-w', String(process.pid)], { stdio: 'ignore' }).on('error', () => {});
@@ -456,20 +483,51 @@ async function accessTree() {
 }
 
 /* ---------------- http (this Mac only) ---------------- */
-const page = () => fs.readFileSync(path.join(ROOT, 'app.html'), 'utf8').replace('{{TOKEN}}', TOKEN);
+// Public loopback requests receive instructions. A tab unlocked from the
+// private file holds its process-scoped console key in same-origin session storage.
+const lockedPage = `<!doctype html><meta charset="utf-8"><title>Open Jarvis</title>
+<p>Open the Jarvis Mac app or run <code>node j.js console</code> from your Jarvis folder.</p>
+<script>
+(async () => {
+  const key = sessionStorage.getItem('jarvis.console');
+  if (!key) return;
+  const reply = await fetch('/app', { headers: { 'x-jarvis-token': key }, cache: 'no-store' });
+  if (!reply.ok) { sessionStorage.removeItem('jarvis.console'); return; }
+  const html = await reply.text();
+  document.open(); document.write(html); document.close();
+})().catch(() => {});
+</script>`;
+const htmlHeaders = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
+  'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY', 'x-content-type-options': 'nosniff' };
 const json = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
 const server = http.createServer(async (req, res) => {
   const host = String(req.headers.host || '');
   if (!/^(127\.0\.0\.1|localhost):\d+$/.test(host)) return json(res, 403, { error: 'forbidden' });
   const url = new URL(req.url, 'http://x');
+  const supplied = req.headers['x-jarvis-token'];
+  if (req.method === 'POST' && url.pathname === '/app') {
+    let body = '';
+    for await (const chunk of req) {
+      body += chunk;
+      if (body.length > 256) return json(res, 413, {});
+    }
+    if (!matchesKey(new URLSearchParams(body).get('key'), CONSOLE_TOKEN)) {
+      return json(res, 401, { error: 'Open the private Jarvis launcher.' });
+    }
+    res.writeHead(200, htmlHeaders);
+    return res.end(`<!doctype html><meta charset="utf-8"><script>
+      sessionStorage.setItem('jarvis.console', '${CONSOLE_TOKEN}'); location.replace('/app');
+    </script>`);
+  }
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/app')) {
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-    return res.end(page());
+    if (supplied && !matchesKey(supplied, CONSOLE_TOKEN)) return json(res, 401, { error: 'Session expired' });
+    res.writeHead(200, htmlHeaders);
+    return res.end(supplied ? fs.readFileSync(path.join(ROOT, 'app.html'), 'utf8') : lockedPage);
   }
   if (!url.pathname.startsWith('/api/')) return json(res, 404, { error: 'not found' });
-  // Every API call needs the secret token, so other websites open in a browser cannot command Jarvis.
-  const given = Buffer.from(String(req.headers['x-jarvis-token'] || ''));
-  if (given.length !== TOKEN.length || !crypto.timingSafeEqual(given, Buffer.from(TOKEN))) return json(res, 401, { error: 'unauthorized' });
+  if (!matchesKey(supplied, TOKEN) && !matchesKey(supplied, CONSOLE_TOKEN)) {
+    return json(res, 401, { error: 'unauthorized' });
+  }
   let body = {};
   if (req.method === 'POST') {
     let raw = ''; for await (const c of req) { raw += c; if (raw.length > 1e6) return json(res, 413, {}); }
@@ -581,4 +639,7 @@ const server = http.createServer(async (req, res) => {
 });
 server.requestTimeout = 0; server.headersTimeout = 0; server.timeout = 0;
 if (SELFTEST) setTimeout(() => process.exit(0), 700);
-server.listen(SELFTEST ? 0 : config.port, '127.0.0.1', () => log(`Jarvis is up at http://127.0.0.1:${config.port}  (texting: ${imessage})`));
+server.listen(SELFTEST ? 0 : config.port, '127.0.0.1', () => {
+  if (!SELFTEST) publishLocalAccess(server.address().port);
+  log(`Jarvis is up on loopback (texting: ${imessage})`);
+});

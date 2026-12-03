@@ -38,5 +38,5 @@ cat > "$APP" <<PL
 PL
 launchctl bootout "gui/$(id -u)/com.jarvis.app" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$APP"
-echo "Jarvis is installed and running. Console: http://127.0.0.1:4747"
+echo "Jarvis is installed and running. Open the console with: node j.js console"
 echo "Grant Full Disk Access to: $(readlink -f "$NODE" 2>/dev/null || echo "$NODE")"

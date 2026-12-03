@@ -27,7 +27,7 @@ It is a small local service plus a native Mac app. The thinking is done by the [
 | `j.js` | The command Jarvis calls for reminders, texts, sign-ins, usage, and its own maintenance. |
 | `install.sh` / `uninstall.sh` | Start at login and keep running, or remove that. |
 
-The service listens on `127.0.0.1` only. Every API call needs a random token generated on first run, and requests with a foreign `Host` header are refused, so other websites open in your browser cannot command it.
+The service binds to loopback. Open the Mac app or run `node j.js console` to unlock a browser tab with the owner-only launcher file. The CLI and browser use separate credentials that expire on service restart.
 
 ## Requirements
 
@@ -43,7 +43,7 @@ The service listens on `127.0.0.1` only. Every API call needs a random token gen
 git clone <this repo> ~/Jarvis
 cd ~/Jarvis
 npm install
-cp config.example.json config.json
+install -m 600 config.example.json config.json
 ./app/build.sh
 ./install.sh
 ```
